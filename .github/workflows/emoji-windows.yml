@@ -1,0 +1,81 @@
+name: Check EmojiCatalog on Windows
+on:
+  push:
+    branches: ['verify/emoji-windows-3286']
+
+permissions:
+  contents: read
+
+jobs:
+  emoji:
+    if: github.repository == 'Mnilax/telegram-macos' && github.actor == 'Mnilax' && github.ref == 'refs/heads/verify/emoji-windows-3286' && github.event.created && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 210
+    env:
+      GIT_CONFIG_COUNT: '2'
+      GIT_CONFIG_KEY_0: core.longpaths
+      GIT_CONFIG_VALUE_0: 'true'
+      GIT_CONFIG_KEY_1: core.autocrlf
+      GIT_CONFIG_VALUE_1: 'false'
+      TELEGRAM_RUST_STANDALONE: '1'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: 9cc764fd8962d1eac07f5eab6b121ef6d6ba5609
+          persist-credentials: false
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+          installer-args: OptionsInstallAssertsToolchain=0 OptionsInstallNoAssertsToolchain=1
+          cache: 'false'
+      - name: Fetch public dependencies and stage the engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h . /c
+          swift --version
+          rustc --version
+          test "$(git rev-parse HEAD)" = 9cc764fd8962d1eac07f5eab6b121ef6d6ba5609
+          git rev-parse HEAD
+          git -c submodule.packages/Loom.url=https://github.com/TelegramMessenger/Loom.git submodule update --init --filter=blob:none -- packages/Loom
+          test "$(git -C packages/Loom rev-parse HEAD)" = 81bf6cf9dd04e15a1b6cdd3bc814b3ff4fdeeea4
+          ios=submodules/telegram-ios
+          git clone --single-branch --branch loom-macos-pin --filter=blob:none --no-checkout https://github.com/TelegramMessenger/Telegram-iOS.git "$ios"
+          git -C "$ios" sparse-checkout set --cone build-system/lean third-party/lean-runtime third-party/mtproto-engine \
+            submodules/{SSignalKit,ManagedFile,Utils/RangeSet,Emoji,MediaPreuploadRegistry,SimBindRules,TelegramUI/Components/RichTextEditor/Sources/RichTextEditorCore,TelegramCore,PasscodeCore,Postbox,MTProtoRustEngine,WalletContext,sqlcipher,WebProxyTransport,TelegramApi}
+          git -C "$ios" checkout --detach 8db26a48fea62d9f5cff6fd73783f1e74fdf487c
+          git -C "$ios" submodule update --init --filter=blob:none -- third-party/mtproto-engine
+          git -C "$ios" rev-parse --verify '52a7bbfe55^'
+          engine="$(cygpath -am "$RUNNER_TEMP")/e"
+          echo "TELEGRAM_ENGINE=$engine" >> "$GITHUB_ENV"
+          python -B tools/engine/stage.py --jobs 2 "$engine"
+          df -h .
+      - name: Build Swift dependencies and run the actual XCTest suite
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $drive = (Get-Item .).PSDrive.Name
+          Get-PSDrive -Name $drive | Select-Object Name,Free
+          $lean = Join-Path $env:TELEGRAM_ENGINE 'cache/lean-4.36.0'
+          if (Test-Path -LiteralPath $lean) {
+            $resolved = (Resolve-Path -LiteralPath $lean).Path
+            if ($resolved -ne (Join-Path $env:RUNNER_TEMP 'e/cache/lean-4.36.0').Replace('/', '\')) { throw 'Unexpected Lean cache path' }
+            Remove-Item -LiteralPath $resolved -Force -Recurse
+          }
+          cargo fetch --manifest-path rust/app/Cargo.toml --locked --target x86_64-pc-windows-msvc
+          & 'C:\Program Files\Git\bin\bash.exe' rust/app/build.sh
+          Push-Location $env:TELEGRAM_ENGINE
+          cargo build --release --locked --manifest-path native/Cargo.toml
+          Pop-Location
+          Get-PSDrive -Name $drive | Select-Object Name,Free
+          $report = Join-Path $env:RUNNER_TEMP 'emoji.xml'
+          swift test --package-path packages/EmojiCatalog --scratch-path "$env:RUNNER_TEMP/s" --jobs 2 -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH --filter EmojiesFrameTests --parallel --num-workers 1 --xunit-output $report
+          [xml]$xml = Get-Content -Raw -LiteralPath $report
+          $cases = $xml.SelectNodes('//testcase')
+          if ($cases.Count -ne 6 -or $xml.SelectNodes('//testcase[skipped or failure or error]').Count) { throw 'Expected six passing tests' }
+          $cases | ForEach-Object { Write-Output $_.name }
