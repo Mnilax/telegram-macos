@@ -1,0 +1,113 @@
+name: Check Settings search on Linux
+on:
+  push:
+    branches: ['verify/settings-clear-3885-b']
+permissions:
+  contents: read
+jobs:
+  sample:
+    if: github.repository == 'Mnilax/telegram-macos' && github.actor == 'Mnilax' && github.ref == 'refs/heads/verify/settings-clear-3885-b'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      TG_ISOLATED_PROFILE: settings-test-3885
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '4'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      BASE: 824782eb32b6a9e6e8ba9cc765f3278b5f7526b6
+      CHANGE: 2c1e6b7785c20bd78ba74e82c88acb3b9024017f
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Confirm commits and prepare the isolated runner
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$CHANGE"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          git diff --check "$BASE" "$CHANGE"
+          git diff --stat "$BASE" "$CHANGE"
+          cp check-settings.py "$RUNNER_TEMP/"
+          git switch --detach "$BASE"
+          df -h .
+          cat /etc/os-release
+          nproc
+          echo "TELEGRAM_ENGINE=$RUNNER_TEMP/engine" >> "$GITHUB_ENV"
+          sudo apt-get -q update
+          sudo apt-get install -y --no-install-recommends clang-18 lld lld-18 llvm-18 cmake ninja-build meson nasm gperf make patch perl pkg-config gcc g++ libasound2-dev libpulse-dev libpipewire-0.3-dev libglib2.0-dev libgbm-dev libdrm-dev libegl-dev libgl-dev zlib1g-dev libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwebkit2gtk-4.1-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev xvfb xauth mesa-vulkan-drivers fonts-dejavu-core
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+          cache: 'false'
+      - name: Get public upstream sources and stage TelegramEngine
+        run: |
+          set -euo pipefail
+          swift --version
+          rustc --version
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          git submodule update --init --depth 1 --jobs 3 -- packages/Loom third-party/widget-sandbox third-party/twidget submodules/tlottie submodules/tinyasr submodules/libprisma submodules/tg_owt submodules/tgcalls tools/agent-harness
+          git submodule status
+          ios=submodules/telegram-ios
+          git clone --single-branch --branch loom-macos-pin --no-checkout --filter=blob:none https://github.com/TelegramMessenger/Telegram-iOS.git "$ios"
+          git -C "$ios" checkout --detach 8db26a48fea62d9f5cff6fd73783f1e74fdf487c
+          git -C "$ios" submodule update --init --depth 1 -- third-party/mtproto-engine third-party/td/td
+          python3 -B tools/engine/stage.py --jobs 4 "$TELEGRAM_ENGINE"
+          df -h .
+      - name: Build Telegram on the base commit
+        id: base
+        run: |
+          set -euo pipefail
+          export CC=clang-18 CXX=clang++-18
+          python3 -B packages/TelegramHost/build.py --engine "$TELEGRAM_ENGINE" --jobs 4 > "$RUNNER_TEMP/base.log" 2>&1 || { tail -100 "$RUNNER_TEMP/base.log"; exit 1; }
+          tail -10 "$RUNNER_TEMP/base.log"
+          df -h .
+      - name: Check settings.root with the screen driver
+        run: |
+          set -euo pipefail
+          export LOOM_HOST_LIBRARY="$PWD/packages/Loom/Devkit/gpui/target/release"
+          swift build --package-path packages/Loom/Devkit/desktop --product LoomDesktop --jobs 4 -Xswiftc -use-ld=lld -Xlinker -z -Xlinker nostart-stop-gc > "$RUNNER_TEMP/desktop.log" 2>&1 || { tail -55 "$RUNNER_TEMP/desktop.log"; exit 1; }
+          xvfb-run -a tools/loom/loom drive settings.root --size 1100x1500 --focus search --tokens 800
+      - name: Verify the base in the sample app
+        if: always() && steps.base.outcome == 'success'
+        run: |
+          app="$(tail -1 "$RUNNER_TEMP/base.log")"
+          test -x "$app"
+          LD_LIBRARY_PATH="$(dirname "$app"):$(dirname "$app")/lib:${LD_LIBRARY_PATH:-}" python3 "$RUNNER_TEMP/check-settings.py" "$RUNNER_TEMP/before" "$app"
+      - name: Check the settings change and build the full app again
+        id: change
+        if: always() && steps.base.outcome == 'success'
+        run: |
+          set -euo pipefail
+          git switch --detach "$CHANGE"
+          git rev-parse HEAD
+          python3 -B tools/lint-deps --ci
+          python3 -B tools/lint-swift-size --ci
+          export CC=clang-18 CXX=clang++-18
+          python3 -B packages/TelegramHost/build.py --engine "$TELEGRAM_ENGINE" --jobs 4 > "$RUNNER_TEMP/head.log" 2>&1 || { tail -100 "$RUNNER_TEMP/head.log"; exit 1; }
+          tail -10 "$RUNNER_TEMP/head.log"
+          df -h .
+      - name: Verify the change in the sample app
+        if: always() && steps.change.outcome == 'success'
+        run: |
+          app="$(tail -1 "$RUNNER_TEMP/head.log")"
+          test -x "$app"
+          LD_LIBRARY_PATH="$(dirname "$app"):$(dirname "$app")/lib:${LD_LIBRARY_PATH:-}" python3 "$RUNNER_TEMP/check-settings.py" "$RUNNER_TEMP/after" "$app"
+      - name: Exercise the sidebar and existing night schedule assertions
+        if: always() && steps.change.outcome == 'success'
+        run: |
+          set -euo pipefail
+          export CC=clang-18 CXX=clang++-18
+          export LOOM_HOST_LIBRARY="$PWD/packages/Loom/Devkit/gpui/target/release"
+          export CLIENT_NATIVE_LIBRARY="$(dirname "$(find "$TELEGRAM_ENGINE/native/target" -name libclient_native.a -print -quit)")"
+          test -f "$CLIENT_NATIVE_LIBRARY/libclient_native.a"
+          export CLIENT_CALLS_LIBRARY="$(dirname "$(find "$PWD/core-xprojects/calls/build" -name libcall_engine.so -print -quit)")"
+          test -f "$CLIENT_CALLS_LIBRARY/libcall_engine.so"
+          export VOICE_OPUS_LIBRARY="$(dirname "$CLIENT_CALLS_LIBRARY")"
+          export LD_LIBRARY_PATH="$LOOM_HOST_LIBRARY:$CLIENT_CALLS_LIBRARY:$(dirname "$(tail -1 "$RUNNER_TEMP/head.log")"):${LD_LIBRARY_PATH:-}"
+          conf="$(python3 -B -c 'import sys;sys.path.insert(0,"packages/TelegramHost");import build;print(build.app_information(build.PACKAGE,"Debug")["SOURCE"])')"
+          xvfb-run -a swift test --package-path packages/TelegramHost --manifest-cache none --jobs 4 -Xswiftc "-D$conf" -Xswiftc -use-ld=lld -Xlinker -z -Xlinker nostart-stop-gc -Xlinker -lfreetype -Xlinker -lfontconfig --filter 'AccountMediaTests/test(SettingsClearsItsRecentSearches|TheNightHasItsTimesOfTheSun)$' > "$RUNNER_TEMP/tests.log" 2>&1 || { grep -m 18 -E 'error:|fatal:|Test Case .*failed' "$RUNNER_TEMP/tests.log" || true; tail -65 "$RUNNER_TEMP/tests.log"; exit 1; }
+          tail -26 "$RUNNER_TEMP/tests.log"
+          grep -E 'Executed 2 tests?, with 0 failures' "$RUNNER_TEMP/tests.log"
